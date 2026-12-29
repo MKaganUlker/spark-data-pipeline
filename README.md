@@ -6,14 +6,27 @@ A batch pipeline in **PySpark** over real data: one month of New York yellow tax
 (2,964,624 rows for January 2024) is checked row by row, split into valid and rejected trips,
 and turned into analytics tables in Parquet.
 
-```
-trips.parquet ──read_trips──► split_valid ──┬─► valid ──┬─► zone_revenue  (+ zones.csv, broadcast join)
-                                            │           ├─► hourly_demand
-                                            │           └─► daily_tips
-                                            └─► rejected (partitioned by reason) ──► quality_report
+```mermaid
+flowchart LR
+    R[(trips.parquet<br/>2.96M rows)] --> S{Quality rules}
+    S -->|96.7%| V[valid]
+    S -->|3.3%, with a reason| X[(rejected)]
+    X --> Q[(quality_report)]
+    Z[(zones.csv)] -->|broadcast join| A
+    V --> A[(zone_revenue)]
+    V --> H[(hourly_demand)]
+    V --> T[(daily_tips)]
 ```
 
 ## What the data looked like
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demand-dark.svg">
+  <img alt="Average taxi trips per day by weekday and hour; busiest on Thursday at 18:00" src="docs/demand-light.svg">
+</picture>
+
+The totals point to Wednesday at 18:00, but January 2024 had five Wednesdays and four Thursdays.
+Per day, Thursday is busier, so `hourly_demand` reports both.
 
 | Reason | Trips (January 2024) |
 |---|---|

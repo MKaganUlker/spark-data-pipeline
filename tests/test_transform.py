@@ -84,10 +84,12 @@ def test_zone_revenue_keeps_trips_from_unknown_zones(spark):
     assert rows == [(1, "Queens", "JFK Airport", 2, 50.0, 6.0), (999, "Unknown", "Unknown", 1, 25.0, 5.0)]
 
 
-def test_hourly_demand_uses_monday_as_first_day(spark):
+def test_hourly_demand_starts_on_monday_and_averages_over_days(spark):
     sunday = {"pickup_at": datetime(2024, 1, 7, 23, 0), "dropoff_at": datetime(2024, 1, 7, 23, 15)}
-    valid, _ = t.split_valid(make(spark, {}, sunday), MONTH)
-    assert [tuple(r) for r in t.hourly_demand(valid).collect()] == [(1, 10, 1, 10.0), (7, 23, 1, 20.0)]
+    next_monday = {"pickup_at": datetime(2024, 1, 8, 10, 0), "dropoff_at": datetime(2024, 1, 8, 10, 30)}
+    trips = [{}, {"vendor_id": 2}, {"vendor_id": 3}, next_monday, sunday]
+    valid, _ = t.split_valid(make(spark, *trips), MONTH)
+    assert [tuple(r) for r in t.hourly_demand(valid).collect()] == [(1, 10, 4, 2, 10.0), (7, 23, 1, 1, 20.0)]
 
 
 def test_daily_tips_ignores_cash(spark):

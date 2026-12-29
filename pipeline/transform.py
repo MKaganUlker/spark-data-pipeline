@@ -106,11 +106,15 @@ def zone_revenue(valid: DataFrame, zones: DataFrame) -> DataFrame:
 
 
 def hourly_demand(valid: DataFrame) -> DataFrame:
-    """Trips and typical speed per weekday (1 = Monday) and hour."""
+    """Trips and typical speed per weekday (1 = Monday) and hour.
+
+    A month has five of some weekdays and four of others, so totals alone cannot be compared.
+    """
     return (
         valid.groupBy((F.weekday("pickup_at") + 1).alias("weekday"), F.hour("pickup_at").alias("hour"))
         .agg(
             F.count("*").alias("trips"),
+            F.round(F.count("*") / F.countDistinct(F.to_date("pickup_at"))).cast("int").alias("trips_per_day"),
             F.round(F.expr("percentile_approx(miles / (minutes / 60), 0.5)"), 1).alias("median_mph"),
         )
         .orderBy("weekday", "hour")

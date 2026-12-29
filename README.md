@@ -10,8 +10,7 @@ and turned into analytics tables in Parquet.
 flowchart LR
     R[(trips.parquet<br/>2.96M rows)] --> S{Quality rules}
     S -->|96.7%| V[valid]
-    S -->|3.3%, with a reason| X[(rejected)]
-    X --> Q[(quality_report)]
+    S -->|3.3%, with a reason| X[(rejected<br/>+ quality_report)]
     Z[(zones.csv)] -->|broadcast join| A
     V --> A[(zone_revenue)]
     V --> H[(hourly_demand)]

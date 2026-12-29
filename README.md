@@ -1,45 +1,60 @@
 # spark-data-pipeline
 
-A batch ETL pipeline in **PySpark**: raw e-commerce orders (CSV) go through a data-quality
-step and come out as three analytics tables in Parquet.
+[![ci](https://github.com/MKaganUlker/spark-data-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/MKaganUlker/spark-data-pipeline/actions/workflows/ci.yml)
+
+A batch pipeline in **PySpark** over real data: one month of New York yellow taxi trips
+(2,964,624 rows for January 2024) is checked row by row, split into valid and rejected trips,
+and turned into analytics tables in Parquet.
 
 ```
-orders.csv ──read_raw (explicit schema)──► clean ──┬─► daily_revenue   (partitioned by country)
-                                                    ├─► top_products
-                                                    └─► customer_summary
+trips.parquet ──read_trips──► split_valid ──┬─► valid ──┬─► zone_revenue  (+ zones.csv, broadcast join)
+                                            │           ├─► hourly_demand
+                                            │           └─► daily_tips
+                                            └─► rejected (partitioned by reason) ──► quality_report
 ```
 
-## Steps
+## What the data looked like
 
-| Step | What it does |
+| Reason | Trips (January 2024) |
 |---|---|
-| `read_raw` | Reads CSV with a fixed schema, so a bad file cannot silently change column types |
-| `clean` | Drops rows with no customer, non-positive quantity/price or an unparseable timestamp; de-duplicates `order_id` keeping the latest version (window function); adds `revenue` |
-| `daily_revenue` | Paid revenue and order count per day and country |
-| `top_products` | Products ranked by paid revenue |
-| `customer_summary` | Paid orders, revenue, refunds, first and last order per customer |
+| no_distance | 55,855 |
+| not_a_positive_fare (refunds, voids) | 38,260 |
+| too_long (over 4 hours) | 1,878 |
+| no_duration | 870 |
+| too_far (over 100 miles) | 55 |
+| outside_month | 18 |
+| duplicate | 8 |
 
-Every step is a pure function `DataFrame -> DataFrame` in `pipeline/transform.py`, so each
-one is unit-tested on small in-memory data (`tests/test_transform.py`).
+In total 96,944 trips (3.3%) are rejected. JFK Airport is the pickup zone with the most revenue,
+11.2 million USD from 138,270 trips.
 
-The sample data (`pipeline/generate.py`) is synthetic and seeded, with planted bad rows
-(negative quantity, missing customer, zero price, broken timestamp, a later duplicate) that
-the tests expect the cleaning step to remove.
+## Design decisions
+
+- **Nothing disappears.** Rejected rows are written with the first rule they broke, and the job
+  stops if valid + rejected does not equal the input.
+- **Refunds are not duplicates.** Dropping repeats of the same trip key straight away would remove
+  31,109 rows, and could keep the refund instead of the trip. Checking the rules first leaves 8 real duplicates.
+- **Trips from unknown zones are kept**: the zone lookup is a left join.
+- **Tips use card payments only**, because this dataset does not record cash tips.
+- Every step is a function `DataFrame -> DataFrame` in `pipeline/transform.py`, tested on small
+  in-memory rows, including the limits of each rule and a null in every column.
 
 ## Run
 
-Needs Java 8+ and Python 3.10+.
+Needs Java 8+ and Python 3.10+. The download is about 50 MB.
 
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
-python -m pipeline.generate
-python -m pipeline.run --input data/raw/orders.csv --output data/out
+python -m pipeline.download --month 2024-01
+python -m pipeline.run --month 2024-01              # tables in data/out
+python -m pipeline.run --month 2024-01 --show-only  # print only (Windows without winutils)
 ```
 
-CI (GitHub Actions, free) runs the tests and then the full job end to end on Linux.
-The code uses only standard Spark APIs and runs in local mode; it has not been run on a
-cluster or Databricks.
+CI (GitHub Actions, free) runs the tests and then the whole month end to end. The job runs in
+Spark local mode; it has not been run on a cluster or Databricks.
+
+Data: [NYC Taxi & Limousine Commission trip records](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page).
 
 ## How it was built
 

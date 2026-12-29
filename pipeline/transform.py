@@ -1,79 +1,127 @@
-"""Pure transformation steps. Each takes and returns a DataFrame, so each is testable alone."""
+"""Pure transformation steps. Each takes and returns DataFrames, so each is testable alone."""
 
-from pyspark.sql import DataFrame, SparkSession, Window
+from datetime import date
+
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
-RAW_SCHEMA = T.StructType(
+ZONE_SCHEMA = T.StructType(
     [
-        T.StructField("order_id", T.StringType()),
-        T.StructField("customer_id", T.StringType()),
-        T.StructField("country", T.StringType()),
-        T.StructField("product", T.StringType()),
-        T.StructField("category", T.StringType()),
-        T.StructField("quantity", T.IntegerType()),
-        T.StructField("unit_price", T.DoubleType()),
-        T.StructField("order_ts", T.StringType()),
-        T.StructField("status", T.StringType()),
+        T.StructField("zone_id", T.IntegerType()),
+        T.StructField("borough", T.StringType()),
+        T.StructField("zone", T.StringType()),
+        T.StructField("service_zone", T.StringType()),
     ]
 )
+TRIP_KEY = ["vendor_id", "pickup_at", "dropoff_at", "pickup_zone_id", "dropoff_zone_id"]
+MAX_HOURS = 4
+MAX_MILES = 100
 
 
-def read_raw(spark: SparkSession, path: str) -> DataFrame:
-    """Reads the CSV with an explicit schema: no inference, no silent type drift."""
-    return spark.read.csv(path, header=True, schema=RAW_SCHEMA, mode="PERMISSIVE")
+def read_trips(spark: SparkSession, path: str) -> DataFrame:
+    """Picks and renames the needed columns; a missing column fails here, not halfway through."""
+    c = F.col
+    return spark.read.parquet(path).select(
+        c("VendorID").cast("int").alias("vendor_id"),
+        c("tpep_pickup_datetime").cast("timestamp").alias("pickup_at"),
+        c("tpep_dropoff_datetime").cast("timestamp").alias("dropoff_at"),
+        c("PULocationID").cast("int").alias("pickup_zone_id"),
+        c("DOLocationID").cast("int").alias("dropoff_zone_id"),
+        c("trip_distance").cast("double").alias("miles"),
+        c("payment_type").cast("int").alias("payment_type"),
+        c("fare_amount").cast("double").alias("fare"),
+        c("tip_amount").cast("double").alias("tip"),
+        c("total_amount").cast("double").alias("total"),
+    )
 
 
-def clean(df: DataFrame) -> DataFrame:
-    """Data-quality step.
+def read_zones(spark: SparkSession, path: str) -> DataFrame:
+    return spark.read.csv(path, header=True, schema=ZONE_SCHEMA)
 
-    Drops rows without a customer, with non-positive quantity or price, or with an
-    unparseable timestamp; keeps the latest version of each order_id.
+
+def rejection_reason(month: date) -> Column:
+    """First rule a trip breaks, or null for a valid trip.
+
+    Every comparison with a null is null, so missing values are tested first.
     """
-    typed = df.withColumn("order_ts", F.to_timestamp("order_ts"))
-    valid = typed.where(
-        F.col("customer_id").isNotNull()
-        & (F.col("quantity") > 0)
-        & (F.col("unit_price") > 0)
-        & F.col("order_ts").isNotNull()
-    )
-    latest = Window.partitionBy("order_id").orderBy(F.col("order_ts").desc())
+    start = F.lit(month).cast("timestamp")
+    end = F.add_months(F.lit(month), 1).cast("timestamp")
+    minutes = (F.unix_timestamp("dropoff_at") - F.unix_timestamp("pickup_at")) / 60
+    required = ["pickup_at", "dropoff_at", "pickup_zone_id", "miles", "fare", "total"]
+    missing = F.greatest(*[F.col(c).isNull() for c in required])
     return (
-        valid.withColumn("_rn", F.row_number().over(latest))
-        .where(F.col("_rn") == 1)
-        .drop("_rn")
-        .withColumn("revenue", F.round(F.col("quantity") * F.col("unit_price"), 2))
+        F.when(missing, "missing_value")
+        .when((F.col("pickup_at") < start) | (F.col("pickup_at") >= end), "outside_month")
+        .when(minutes <= 0, "no_duration")
+        .when(minutes > MAX_HOURS * 60, "too_long")
+        .when((F.col("fare") <= 0) | (F.col("total") <= 0), "not_a_positive_fare")
+        .when(F.col("miles") <= 0, "no_distance")
+        .when(F.col("miles") > MAX_MILES, "too_far")
     )
 
 
-def daily_revenue(df: DataFrame) -> DataFrame:
-    """Paid revenue per day and country."""
+def split_valid(trips: DataFrame, month: date) -> tuple[DataFrame, DataFrame]:
+    """Returns (valid, rejected). Rejected rows keep their reason instead of disappearing.
+
+    Together they always hold every input row. Repeats of the same trip are rejected as
+    duplicates, but only among otherwise valid rows: a refund must not push out the real trip.
+    """
+    checked = trips.withColumn("reason", rejection_reason(month))
+    broken = checked.where(F.col("reason").isNotNull())
+    same_trip = Window.partitionBy(*TRIP_KEY).orderBy(F.col("total").desc(), F.col("miles").desc())
+    ranked = checked.where(F.col("reason").isNull()).withColumn("_n", F.row_number().over(same_trip))
+    duplicates = ranked.where(F.col("_n") > 1).drop("_n").withColumn("reason", F.lit("duplicate"))
+    valid = (
+        ranked.where(F.col("_n") == 1)
+        .drop("_n", "reason")
+        .withColumn("minutes", (F.unix_timestamp("dropoff_at") - F.unix_timestamp("pickup_at")) / 60)
+    )
+    return valid, broken.unionByName(duplicates)
+
+
+def quality_report(rejected: DataFrame) -> DataFrame:
+    return rejected.groupBy("reason").agg(F.count("*").alias("trips")).orderBy(F.col("trips").desc(), "reason")
+
+
+def zone_revenue(valid: DataFrame, zones: DataFrame) -> DataFrame:
+    """Trips and money per pickup zone. The lookup is tiny, so it is broadcast, not shuffled."""
+    per_zone = valid.groupBy("pickup_zone_id").agg(
+        F.count("*").alias("trips"),
+        F.round(F.sum("total"), 2).alias("revenue"),
+        F.round(F.avg("miles"), 2).alias("avg_miles"),
+    )
     return (
-        df.where(F.col("status") == "paid")
-        .groupBy(F.to_date("order_ts").alias("date"), "country")
-        .agg(F.round(F.sum("revenue"), 2).alias("revenue"), F.count("*").alias("orders"))
-        .orderBy("date", "country")
+        per_zone.join(F.broadcast(zones), F.col("pickup_zone_id") == F.col("zone_id"), "left")
+        .select(
+            "pickup_zone_id",
+            F.coalesce("borough", F.lit("Unknown")).alias("borough"),
+            F.coalesce("zone", F.lit("Unknown")).alias("zone"),
+            "trips",
+            "revenue",
+            "avg_miles",
+        )
+        .orderBy(F.col("revenue").desc(), "pickup_zone_id")
     )
 
 
-def top_products(df: DataFrame, n: int = 10) -> DataFrame:
-    """Best-selling products by paid revenue."""
+def hourly_demand(valid: DataFrame) -> DataFrame:
+    """Trips and typical speed per weekday (1 = Monday) and hour."""
     return (
-        df.where(F.col("status") == "paid")
-        .groupBy("product", "category")
-        .agg(F.round(F.sum("revenue"), 2).alias("revenue"), F.sum("quantity").alias("units"))
-        .orderBy(F.col("revenue").desc(), "product")
-        .limit(n)
+        valid.groupBy((F.weekday("pickup_at") + 1).alias("weekday"), F.hour("pickup_at").alias("hour"))
+        .agg(
+            F.count("*").alias("trips"),
+            F.round(F.expr("percentile_approx(miles / (minutes / 60), 0.5)"), 1).alias("median_mph"),
+        )
+        .orderBy("weekday", "hour")
     )
 
 
-def customer_summary(df: DataFrame) -> DataFrame:
-    """One row per customer: paid orders, paid revenue, refund count, first and last order."""
-    paid = F.col("status") == "paid"
-    return df.groupBy("customer_id").agg(
-        F.sum(F.when(paid, 1).otherwise(0)).alias("paid_orders"),
-        F.round(F.sum(F.when(paid, F.col("revenue")).otherwise(0.0)), 2).alias("revenue"),
-        F.sum(F.when(F.col("status") == "refunded", 1).otherwise(0)).alias("refunds"),
-        F.min("order_ts").alias("first_order"),
-        F.max("order_ts").alias("last_order"),
+def daily_tips(valid: DataFrame) -> DataFrame:
+    """Tip share per day. Card payments only: cash tips are not recorded in this dataset."""
+    return (
+        valid.where(F.col("payment_type") == 1)
+        .groupBy(F.to_date("pickup_at").alias("date"))
+        .agg(F.count("*").alias("card_trips"), F.round(100 * F.sum("tip") / F.sum("fare"), 1).alias("tip_percent"))
+        .orderBy("date")
     )

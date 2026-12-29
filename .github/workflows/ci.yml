@@ -19,8 +19,14 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pip install ruff==0.8.4 && ruff check . && ruff format --check .
       - run: pytest -q
-      - name: End-to-end run
+      - uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: tlc-2024-01
+      - name: End-to-end run on a real month (about 3 million trips)
         run: |
-          python -m pipeline.generate
-          python -m pipeline.run --input data/raw/orders.csv --output data/out
-          test -d data/out/daily_revenue
+          python -m pipeline.download --month 2024-01
+          python -m pipeline.run --month 2024-01
+          for t in quality_report zone_revenue hourly_demand daily_tips rejected; do
+            test -f "data/out/$t/_SUCCESS"
+          done
